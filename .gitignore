@@ -35,6 +35,9 @@ bld/
 # Visual Studio 2017 auto generated files
 Generated\ Files/
 
+# VS Code directories
+.vscode/
+
 # MSTest test Results
 [Tt]est[Rr]esult*/
 [Bb]uild[Ll]og.*
@@ -111,6 +114,7 @@ ipch/
 *.vsp
 *.vspx
 *.sap
+*.prfsession
 
 # Visual Studio Trace Files
 *.e2e

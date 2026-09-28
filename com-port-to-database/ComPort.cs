@@ -1,141 +1,252 @@
-﻿using System.Threading;
-using System.IO.Ports;
 using System;
-using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace com_port_to_database
 {
-    public class ComPort
+    public sealed class ComPort : IDisposable
     {
-        public static bool _run;
-        public bool _continue;
+        private static readonly log4net.ILog Log = log4net.LogManager.GetLogger(typeof(ComPort));
 
-        private SerialPort _serialPort;
-        private Thread _readThread;
-        private Attributes.PortConfig portConfig;
+        private readonly ICommandRepository repository;
+        private readonly ISerialPortFactory serialPortFactory;
+        private readonly TimeSpan idleDelay;
+        private readonly object stateLock = new object();
 
-        public ComPort(Attributes.PortConfig portConfig)
+        private CancellationTokenSource cancellation;
+        private ISerialPortConnection connection;
+        private Task workerTask;
+        private bool disposed;
+
+        public ComPort(
+            PortConfig config,
+            ICommandRepository repository,
+            ISerialPortFactory serialPortFactory,
+            TimeSpan idleDelay)
         {
-            this.portConfig = portConfig;
+            Config = config ?? throw new ArgumentNullException(nameof(config));
+            this.repository = repository ?? throw new ArgumentNullException(nameof(repository));
+            this.serialPortFactory = serialPortFactory ?? throw new ArgumentNullException(nameof(serialPortFactory));
+            if (idleDelay <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idleDelay));
+            }
+
+            this.idleDelay = idleDelay;
         }
 
-        // The method opens a new serial port connection
-        public int Open()
+        public PortConfig Config { get; }
+
+        public bool IsRunning
         {
-            bool _error = false;
-
-            _serialPort = new SerialPort();
-
-            // At least one thread is going to be created
-            _run = true;
-
-
-            try
+            get
             {
-                // Set the appropriate properties
-                _serialPort.PortName = portConfig.portName;
-                _serialPort.BaudRate = Convert.ToInt32(portConfig.baudRate);
-                _serialPort.DataBits = Convert.ToInt16(portConfig.dataBits);
-                _serialPort.StopBits = (StopBits)Enum.Parse(typeof(StopBits), portConfig.stopBits);
-                _serialPort.Handshake = (Handshake)Enum.Parse(typeof(Handshake), portConfig.handShaking);
-                _serialPort.Parity = (Parity)Enum.Parse(typeof(Parity), portConfig.parity);
-
-                // Set the read/write timeouts
-                _serialPort.ReadTimeout = Convert.ToInt32(portConfig.timeOut);
-                _serialPort.WriteTimeout = Convert.ToInt32(portConfig.timeOut);
+                lock (stateLock)
+                {
+                    return workerTask != null && !workerTask.IsCompleted;
+                }
             }
-            catch (Exception e)
-            {
-                Service.log.Error("The com port settings error: " + e);
-                return 0x0A;
-            }
+        }
 
-            try
+        public bool Start()
+        {
+            lock (stateLock)
             {
-                _serialPort.Open();
-            }
-            catch (Exception e)
-            { Service.log.Error(e); _error = true; }
+                ThrowIfDisposed();
+                if (workerTask != null && !workerTask.IsCompleted)
+                {
+                    return true;
+                }
 
-            if (_serialPort.IsOpen && _error == false)
-            {
-                Service.log.Debug(Convert.ToString(portConfig.portName) + " is open");
-                // Create a new thread to read and write on the serial port 
-                _continue = true;
-                _readThread = new Thread(() => PortBegin(ref portConfig.portData));
+                cancellation?.Dispose();
+                cancellation = new CancellationTokenSource();
+                connection = serialPortFactory.Create(Config);
                 try
                 {
-                    _readThread.Start();
+                    connection.Open();
                 }
-                catch(ThreadStateException e) { Service.log.Error(e); }
-                catch (OutOfMemoryException e) { Service.log.Error(e); }
-            } else
-            {
-                Thread.Sleep(Service.millisec);
-                Service.InitConfig();
-                return 0x0B;
-            }
-            return 0x00;
-        }
-
-        // The method reads and writes data on the serial port 
-        private void PortBegin(ref List<Attributes.PortData> portData)
-        {
-            byte i = 0;
-            int len = portData.Count;
-            Attributes.ReadData readData = 
-            new Attributes.ReadData { id = portData[i].id, read = null };
-
-            while (_continue && _run)
-            {
-
-                // Send the data to the serial port 
-                if (!String.IsNullOrEmpty(portData[i].send))
+                catch (Exception exception)
                 {
-                    PortSend(portData[i].send);
+                    Log.Error($"Could not open serial port {Config.PortName}.", exception);
+                    CloseConnection();
+                    cancellation.Dispose();
+                    cancellation = null;
+                    return false;
                 }
 
-                PortRead(ref readData);
-
-                // The static method writes the serial port data to SQL database
-                if (!String.IsNullOrEmpty(readData.read)) SqlData.Write(readData.id, readData.read);
-                
-                if (i < len - 1) i++;
-                else i = 0;
-
-                readData.id = portData[i].id;
+                var token = cancellation.Token;
+                var workerConnection = connection;
+                workerTask = Task.Factory.StartNew(
+                    () => Run(workerConnection, token),
+                    token,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
+                Log.Info($"Serial port {Config.PortName} is open.");
+                return true;
             }
-            _readThread.Join(500);
-            _serialPort.Close();
-            Service.InitConfig();
         }
 
-        // Read the data from the serial port using ReadLine method
-        private void PortRead(ref Attributes.ReadData rd)
+        public void Stop(TimeSpan timeout)
+        {
+            Task task;
+            lock (stateLock)
+            {
+                cancellation?.Cancel();
+                task = workerTask;
+            }
+
+            // Disposing the port interrupts a blocking read immediately.
+            CloseConnection();
+
+            if (task != null && !task.IsCompleted)
+            {
+                try
+                {
+                    if (!task.Wait(timeout))
+                    {
+                        Log.Warn($"Timed out waiting for serial port {Config.PortName} to stop.");
+                    }
+                }
+                catch (AggregateException exception)
+                {
+                    var flattened = exception.Flatten();
+                    if (!(flattened.InnerExceptions.Count == 1
+                        && flattened.InnerException is OperationCanceledException))
+                    {
+                        Log.Error($"Serial port {Config.PortName} stopped with an error.", flattened);
+                    }
+                }
+            }
+
+            lock (stateLock)
+            {
+                workerTask = null;
+                cancellation?.Dispose();
+                cancellation = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (stateLock)
+            {
+                if (disposed)
+                {
+                    return;
+                }
+
+                disposed = true;
+            }
+
+            Stop(AppSettings.ShutdownTimeout);
+        }
+
+        private void Run(ISerialPortConnection workerConnection, CancellationToken token)
         {
             try
             {
-                // Read the serial port data
-                string message = _serialPort.ReadLine();
-                rd.read = message;
+                while (!token.IsCancellationRequested)
+                {
+                    PortCommand command;
+                    try
+                    {
+                        command = repository.TryClaimNextCommand(Config.PortName);
+                    }
+                    catch (Exception exception)
+                    {
+                        Log.Error($"Could not claim a command for {Config.PortName}.", exception);
+                        return;
+                    }
+
+                    if (command == null)
+                    {
+                        if (token.WaitHandle.WaitOne(idleDelay))
+                        {
+                            return;
+                        }
+
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(command.SendData))
+                        {
+                            workerConnection.WriteLine(command.SendData);
+                        }
+
+                        var response = workerConnection.ReadLine();
+                        repository.CompleteCommand(command.Id, response);
+                    }
+                    catch (TimeoutException exception)
+                    {
+                        FailCommand(command.Id, exception);
+                    }
+                    catch (Exception exception) when (
+                        exception is IOException
+                        || exception is InvalidOperationException
+                        || exception is UnauthorizedAccessException
+                        || exception is ObjectDisposedException)
+                    {
+                        if (!token.IsCancellationRequested)
+                        {
+                            FailCommand(command.Id, exception);
+                            Log.Error($"Serial port {Config.PortName} disconnected.", exception);
+                        }
+
+                        return;
+                    }
+                    catch (Exception exception)
+                    {
+                        FailCommand(command.Id, exception);
+                        Log.Error($"Command {command.Id} failed on {Config.PortName}.", exception);
+                    }
+                }
             }
-            catch (TimeoutException) { rd.read = null; }
-            catch (ThreadAbortException) { _continue = false; }
-            catch (IOException) { _continue = false; }
-            catch (Exception) { _continue = false; }
+            finally
+            {
+                CloseConnection();
+                Log.Info($"Serial port {Config.PortName} is closed.");
+            }
         }
 
-        // Send the data to the serial port using WriteLine method
-        private void PortSend(string IncomingData)
-         {
-             try
-             {
-              // Send the user's text straight out the port 
-              _serialPort.WriteLine(IncomingData);
+        private void FailCommand(int commandId, Exception exception)
+        {
+            try
+            {
+                repository.FailCommand(commandId, exception.Message);
             }
-             catch (TimeoutException) { }  
-             catch (Exception) { _continue = false; }
+            catch (Exception repositoryException)
+            {
+                Log.Error($"Could not record failure for command {commandId}.", repositoryException);
+            }
+        }
+
+        private void CloseConnection()
+        {
+            var port = Interlocked.Exchange(ref connection, null);
+            if (port == null)
+            {
+                return;
+            }
+
+            try
+            {
+                port.Dispose();
+            }
+            catch (Exception exception)
+            {
+                Log.Warn($"Could not dispose serial port {Config.PortName} cleanly.", exception);
+            }
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (disposed)
+            {
+                throw new ObjectDisposedException(nameof(ComPort));
+            }
         }
     }
 }

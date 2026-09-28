@@ -1,32 +1,46 @@
-﻿using System;
-using Topshelf;
+using System;
+using System.Configuration;
+using System.IO;
+using log4net;
 using log4net.Config;
+using Topshelf;
 
 namespace com_port_to_database
 {
-    class Program
+    internal static class Program
     {
-        static void Main(string[] args)
+        private static void Main()
         {
-            //Load configuration from log4net.config 
+            ConfigureLogging();
             XmlConfigurator.Configure();
 
-            // The console application can be installed as a service using Topshelf
-            // To register this application as a Windows service: Service.exe install
-            // To remove this application as a Windows service: Service.exe uninstall
-            var exitCode = HostFactory.Run(hostConfig => {
+            var exitCode = HostFactory.Run(hostConfig =>
+            {
                 hostConfig.UseAssemblyInfoForServiceInfo();
-                hostConfig.RunAsLocalSystem();
-                hostConfig.UseLog4Net();
+                hostConfig.RunAsNetworkService();
                 hostConfig.Service<Service>(serviceConfig =>
                 {
-                    serviceConfig.ConstructUsing(service => new Service());
+                    serviceConfig.ConstructUsing(() => new Service());
                     serviceConfig.WhenStarted(service => service.OnStart());
                     serviceConfig.WhenStopped(service => service.OnStop());
                 });
             });
-            int exitCodeValue = (int)Convert.ChangeType(exitCode, exitCode.GetTypeCode());
-            Environment.ExitCode = exitCodeValue;
+
+            Environment.ExitCode = (int)Convert.ChangeType(exitCode, exitCode.GetTypeCode());
+        }
+
+        private static void ConfigureLogging()
+        {
+            var configuredPath = ConfigurationManager.AppSettings["LogDirectory"];
+            var logDirectory = string.IsNullOrWhiteSpace(configuredPath)
+                ? Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "ComPortToDatabase",
+                    "Logs")
+                : Environment.ExpandEnvironmentVariables(configuredPath);
+
+            Directory.CreateDirectory(logDirectory);
+            GlobalContext.Properties["LogDirectory"] = logDirectory;
         }
     }
 }
